@@ -2,6 +2,8 @@
 
 SplitwiseSim is a discrete event simulator that helps evaluate model serving in LLM inference clusters. It was built to evaluate [Splitwise](#reference), a generative LLM inference serving technique that splits LLM inference phases across different machines. SplitwiseSim can easily be extended to other applications and use cases.
 
+作为第一个git项目的测试！虽晚但绝非无效！
+
 ## Setup
 
 You can set up SplitwiseSim by installing its Python dependencies. We recommend starting with a fresh Python environment.
