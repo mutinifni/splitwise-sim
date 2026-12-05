@@ -2,18 +2,25 @@
 Contract between the simulator and KV transfer policies.
 
 The simulator owns all resources (shared network link, CPU buffer, PCIe copy
-engine, GPU pages, decode slots) and enforces capacity. A policy decides when
-to start the CPU->GPU copy for the next queued request and never mutates
-simulator state.
+engine, GPU pages, decode slots) and enforces capacity. A policy makes two
+kinds of decisions and never mutates simulator state:
 
-PCIe copy decision:
-    simulator builds a ControllerState -> policy.decide(state) -> Decision
-        StartCopy : simulator reserves GPU pages and starts the copy
-                    (it may still refuse if capacity checks fail).
-        RecheckAt : simulator calls decide() again at that time, or earlier
-                    if one of the WakeReason events happens first.
+1. Network: how the shared link's bandwidth is split among pending KV
+   transfers into the decode machine.
+       simulator builds a NetworkState -> policy.network_weights(state)
+       -> {request_id: weight}. Each transfer gets B * w / sum(w); weight 0
+       pauses it. Default: equal sharing.
 
-Units everywhere: seconds, bytes, pages (page size is a config value).
+2. PCIe copy: when to start the CPU->GPU copy for the next queued request.
+       simulator builds a ControllerState -> policy.decide(state) -> Decision
+           StartCopy : simulator reserves GPU pages and starts the copy
+                       (it may still refuse if capacity checks fail).
+           RecheckAt : simulator calls decide() again at that time, or earlier
+                       if one of the WakeReason events happens first.
+
+Both are re-evaluated on every WakeReason event.
+
+Units everywhere: seconds, bytes, bytes/s, pages (page size is a config value).
 
 The simulator also writes an event log (one row per EventType occurrence)
 with columns EVENT_LOG_COLUMNS. Metrics are computed from that log only.
@@ -27,6 +34,7 @@ from enum import Enum
 
 class WakeReason(Enum):
     """Why the simulator is calling the policy."""
+    PREFILL_DONE = "prefill_done"        # new KV ready to send over the network
     KV_ARRIVED = "kv_arrived"            # network transfer into CPU finished
     COPY_DONE = "copy_done"              # PCIe copy finished, engine is free
     PAGES_FREED = "pages_freed"          # a decode request completed
@@ -52,6 +60,38 @@ class ActiveRequest:
 
 
 # ---------------------------------------------------------------------------
+# Network decision
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PendingTransfer:
+    """A KV transfer that has finished prefill and not fully reached the decode machine."""
+    request_id: int
+    kv_bytes: int
+    bytes_remaining: int
+    ready_time: float          # when prefill finished and the KV became sendable
+
+    def __post_init__(self):
+        if not 0 <= self.bytes_remaining <= self.kv_bytes:
+            raise ValueError("bytes_remaining must be in [0, kv_bytes]")
+
+
+@dataclass(frozen=True)
+class NetworkState:
+    """Snapshot for the network decision."""
+    now: float
+    reason: WakeReason
+    link_bandwidth: float      # bytes/s of the shared link into the decode machine
+    transfers: tuple[PendingTransfer, ...]
+    active: tuple[ActiveRequest, ...]
+    free_slots: int
+    cpu_buffer_free: int       # bytes; simulator will not start a transfer that
+                               # cannot reserve its full KV in the CPU buffer
+    next_step_end: float | None
+    step_time: Callable[[int], float]
+
+
+# ---------------------------------------------------------------------------
 # PCIe copy decision
 # ---------------------------------------------------------------------------
 
@@ -65,6 +105,9 @@ class QueuedRequest:
     pages_needed: int          # GPU pages the prompt KV will occupy
     est_copy_time: float       # estimated duration of the copy StartCopy
                                # would start: PCIe for staged, network for push
+    # Estimated time the KV is fully in CPU at the current network share
+    # (== now if already there; None for direct push).
+    est_kv_ready_time: float | None = None
     kv_location: KVLocation = KVLocation.CPU
 
     def __post_init__(self):
@@ -97,7 +140,9 @@ class ControllerState:
 @dataclass(frozen=True)
 class StartCopy:
     """
-    Staged policies: start the CPU->GPU PCIe copy.
+    Staged policies: start the CPU->GPU PCIe copy. If the KV is not yet fully
+    in CPU this is a cut-through (streaming) copy that can never run ahead of
+    network arrival; the simulator may reject it until streaming is supported.
     Direct push: start the network transfer into the GPU pages.
     """
     request_id: int
@@ -120,6 +165,13 @@ class CopyPolicy(ABC):
     def decide(self, state: ControllerState) -> Decision:
         """PCIe decision. Called whenever the FIFO head may be copyable."""
 
+    def network_weights(self, state: NetworkState) -> dict[int, float]:
+        """
+        Network decision. Return a non-negative weight per pending transfer;
+        missing ids get weight 0. Default: equal sharing among all transfers.
+        """
+        return {t.request_id: 1.0 for t in state.transfers}
+
     def reserve_at_prefill_start(self, pages_needed: int, free_pages: int) -> bool:
         """
         Hook for direct push only: return True to reserve destination GPU
@@ -140,6 +192,8 @@ class EventType(Enum):
     PREFILL_END = "prefill_end"
     NET_START = "net_start"
     NET_END = "net_end"
+    NET_RATE = "net_rate"                # transfer's bandwidth share changed;
+                                         # bytes = new rate in bytes/s
     PCIE_START = "pcie_start"
     PCIE_END = "pcie_end"
     DECODE_ADMIT = "decode_admit"
